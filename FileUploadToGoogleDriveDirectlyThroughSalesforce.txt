@@ -1,0 +1,202 @@
+---## Note  ##--  Replace the name of your own named credential before copy pasting the code ---## Note  ##-- 
+
+############## Trigger to upload files Directly in Google Drive through Salesforce ####################
+
+----------------------------------------------------     ContentVersionTrigger  ---------------------------------------------------- 
+
+trigger ContentVersionTrigger on ContentVersion (after insert) {
+    for(ContentVersion cv : trigger.New)
+    {
+        ContentVersionTriggerHandler.callGDrive(cv.Id);
+    }
+}
+
+----------------------------------------------------     ContentVersionTriggerHandler   ---------------------------------------------------- 
+
+
+public class ContentVersionTriggerHandler {
+
+    @future(callout=true)
+    public static void callGDrive(String cvID) {
+
+        //Getting file info here, actual file is stored in VersionData as blob, 
+        //path name in PathOnClient & ID of the orecord in which  file is uploaded in ContentDocumentId 
+        ContentVersion cv = [
+            SELECT Id, Title, ContentDocumentId, VersionData, PathOnClient, FirstPublishLocationId
+            FROM ContentVersion
+            WHERE Id = :cvID
+            LIMIT 1
+        ];
+
+        Id linkedRecordId = cv.FirstPublishLocationId;
+        
+        //Null check for safety (eg : if file is uploaded to a library)
+        if (linkedRecordId == null) {
+            System.debug('File has no FirstPublishLocationId (e.g., uploaded to Library or private files). Aborting.');
+            return;
+        }
+        
+        String sObjectType = linkedRecordId.getSObjectType().getDescribe().getName();
+
+        //calling the getOrCreateFolder with Salesforce files as parameter to create/get base folder
+        String rootFolderId = getOrCreateFolder('Salesforce Files', null);
+        if (rootFolderId == null) {
+            System.debug('Could not get or create parent "Salesforce Files" folder.');
+            return;
+        }
+
+        //again calling the getOrCreateFolder with Name of the SObject
+        // as parameter along with parent folder if as the previous base folder
+        // which we created
+        String objectFolderId = getOrCreateFolder(sObjectType, rootFolderId);
+        if (objectFolderId == null) {
+            System.debug('Could not get or create folder for SObject: ' + sObjectType);
+            return;
+        }
+
+        //again calling the getOrCreateFolder with record id as the parameter 
+        String recordFolderName = (String)linkedRecordId;
+        String recordFolderId = getOrCreateFolder(recordFolderName, objectFolderId);
+        if (recordFolderId == null) {
+            System.debug('Could not get or create folder for Record: ' + recordFolderName);
+            return;
+        }
+
+        //calling the uploadFileToDrive method with parameter as 
+        //the file object and the folder id to Upload the file in there
+        uploadFileToDrive(cv, recordFolderId);
+    }
+
+    //method to search and create a folder in drive if the folder isn't found
+    public static String getOrCreateFolder(String folderName, String parentId) {
+
+        Http http = new Http();
+
+        //Searching for existing folder
+        HttpRequest req = new HttpRequest();
+        req.setMethod('GET');
+        
+        //creating the query to  search for the folder in gdrive
+        String escapedFolderName = folderName.replace('\'', '\\\'');
+        
+        //mime type only looks for folders and name must match exacly with the escapedFolderName
+        String query = 'mimeType="application/vnd.google-apps.folder" and name="' + escapedFolderName + '" and trashed=false';
+        if (parentId != null) query += ' and "' + parentId + '" in parents';
+        
+        //UTF encoding makes the query web-safe by replacing the space with %20 etc
+        query = EncodingUtil.urlEncode(query, 'UTF-8');
+
+        //setting end point and only returning id and name of the folder
+        req.setEndpoint('callout:googleDriveNAamedCredentials/drive/v3/files?q=' + query + '&fields=files(id,name)');
+        HttpResponse res = http.send(req);
+
+        if (res.getStatusCode() != 200) {
+            System.debug('GDrive search failed. Status: ' + res.getStatusCode() + ' Body: ' + res.getBody());
+            return null;
+        }
+
+        //JSON.deserializeUntyped deserializes the response into Map<String, Object>
+        Map<String, Object> jsonResponse = (Map<String, Object>) System.JSON.deserializeUntyped(res.getBody());
+        List<Object> files = (List<Object>) jsonResponse.get('files');
+
+        if (files != null && !files.isEmpty()) {
+            Map<String, Object> folder = (Map<String, Object>) files[0];
+            System.debug('Folder already exists: ' + folder.get('name') + ' (' + folder.get('id') + ')');
+            return (String) folder.get('id');
+        }
+
+        // If Folder is not found then we create it it using a post request
+        HttpRequest createReq = new HttpRequest();
+        createReq.setMethod('POST');
+        createReq.setEndpoint('callout:googleDriveNAamedCredentials/drive/v3/files?fields=id,name');
+        createReq.setHeader('Content-Type', 'application/json');
+
+        //creating metadata if the folder to be created also putting parent folder id if avaialble
+        Map<String, Object> metadata = new Map<String, Object>{
+            'name' => folderName,
+            'mimeType' => 'application/vnd.google-apps.folder'
+        };
+        if (parentId != null) metadata.put('parents', new List<String>{ parentId });
+
+        //serializing the metadata of new folder to be created and sending the req
+        createReq.setBody(System.JSON.serialize(metadata));
+        HttpResponse createRes = http.send(createReq);
+
+        
+        if (createRes.getStatusCode() != 200) {
+            System.debug('GDrive folder creation failed. Status: ' + createRes.getStatusCode() + ' Body: ' + createRes.getBody());
+            return null;
+        }
+
+        //deserializing the response 
+        Map<String, Object> newFolder = (Map<String, Object>) System.JSON.deserializeUntyped(createRes.getBody());
+        System.debug('Created new folder: ' + newFolder);
+
+        //returning the id of the newly created folder
+        return (String) newFolder.get('id');
+    }
+
+    //uploading the axtual file in the folder
+    public static void uploadFileToDrive(ContentVersion cv, String parentFolderId) {
+
+        Blob myBlob = cv.VersionData;
+        String fileName = cv.PathOnClient != null ? cv.PathOnClient : cv.Title;
+        
+        //fetching the extenson of the file
+        String fileExtension = '';
+        Integer lastDot = fileName.lastIndexOf('.');
+        fileExtension = fileName.substring(lastDot + 1).toLowerCase();
+        
+
+        //setting content type of the file
+        String contentType;
+        if (fileExtension == 'jpg' || fileExtension == 'jpeg') contentType = 'image/jpeg';
+        else if (fileExtension == 'png') contentType = 'image/png';
+        else if (fileExtension == 'pdf') contentType = 'application/pdf';
+        else if (fileExtension == 'doc' || fileExtension == 'docx') contentType = 'application/msword';
+        else if (fileExtension == 'xls' || fileExtension == 'xlsx') contentType = 'application/vnd.ms-excel';
+        else if (fileExtension == 'ppt' || fileExtension == 'pptx') contentType = 'application/vnd.ms-powerpoint';
+        else contentType = 'application/octet-stream';
+        
+        //creating metadata for the file to be uploaded and setting it's parent folder id
+        Map<String, Object> metadata = new Map<String, Object>{
+            'name' => fileName,
+            'parents' => new List<String>{ parentFolderId }
+        };
+        String metadataJson = JSON.serialize(metadata);
+        
+        //boundary is a unique number which acts as divider to separate different parts of the multipart request
+        String boundary = '-------314159265358979323846';
+        String delimiter = '\r\n--' + boundary + '\r\n';
+        String closeDelimiter = '\r\n--' + boundary + '--';
+
+        //creating the body in one string and dividing parts of iit using  the delimiter
+        String body = delimiter +
+                        'Content-Type: application/json; charset=UTF-8\r\n\r\n' + metadataJson +
+                        delimiter +
+                        'Content-Type: ' + contentType + '\r\n' +
+                        'Content-Transfer-Encoding: base64\r\n\r\n' +
+                        EncodingUtil.base64Encode(myBlob) +
+                        closeDelimiter;
+
+        HttpRequest req1 = new HttpRequest();
+        req1.setHeader('Content-Type', 'multipart/related; boundary="' + boundary + '"');
+        req1.setMethod('POST');
+        req1.setEndpoint('callout:googleDriveNAamedCredentials/upload/drive/v3/files?uploadType=multipart');
+        req1.setBody(body);
+        
+        //timeout error after this many 120 seconds
+        req1.setTimeout(120 * 1000);
+
+        Http h1 = new Http();
+        HttpResponse resp1 = h1.send(req1);
+
+        System.debug('Upload Status: ' + resp1.getStatusCode() + ' Body: ' + resp1.getBody());
+
+        if (resp1.getStatusCode() == 200 || resp1.getStatusCode() == 201) {
+            System.debug('File uploaded successfully: ' + fileName);
+        } else {
+            System.debug('Upload failed: ' + resp1.getBody());
+        }
+    }
+}

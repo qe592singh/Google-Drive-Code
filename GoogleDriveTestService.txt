@@ -1,0 +1,33 @@
+---## Note  ##--  Replace the name of your own named credential before copy pasting the code ---## Note  ##-- 
+
+
+public with sharing class GoogleDriveTestService {
+
+    public static void testNamedCredential() {
+        try {
+            Http http = new Http();
+            HttpRequest req = new HttpRequest();
+
+           
+            req.setEndpoint('callout:googleDriveNAamedCredentials/drive/v2/files');
+            req.setMethod('GET');
+
+            // Optional: limit results for quick testing
+            req.setEndpoint('callout:googleDriveNAamedCredentials/drive/v2/files?pageSize=5');
+
+            HttpResponse res = http.send(req);
+
+            System.debug('Status Code: ' + res.getStatusCode());
+            System.debug('Response Body: ' + res.getBody());
+
+            if (res.getStatusCode() == 200) {
+                System.debug('✅ Named Credential is working correctly!');
+            } else {
+                System.debug('⚠️ Named Credential call failed.');
+            }
+
+        } catch (Exception e) {
+            System.debug('❌ Exception: ' + e.getMessage());
+        }
+    }
+}
